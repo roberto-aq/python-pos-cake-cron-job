@@ -22,6 +22,11 @@ TAG_EN_AGENCIA = 31
 ADDRESS_KEYWORD = "retira en cs"
 TARGET_STATUS = "Ingresando en Agencia"
 
+# Estados de ordenes a obtener
+# 8 = Empacando, 2 = Shipped -> Enviado
+FILTER_STATUS = [8, 2]
+
+
 # ==================== CONFIGURACIÓN DE SCRAPING ====================
 DELAY_BETWEEN_REQUESTS = 3
 DEBUG_MODE = False

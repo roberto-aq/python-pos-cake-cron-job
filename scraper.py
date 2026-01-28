@@ -1,6 +1,7 @@
 """
 Servientrega Tracking Bot - Módulo de Scraping
 Scrapea el estado de órdenes usando tracking de Servientrega
+VERSIÓN SIN FILTRO - Procesa todas las órdenes con scraping concurrente
 """
 import time
 import requests
@@ -10,6 +11,7 @@ from dataclasses import dataclass
 import logging
 from datetime import datetime
 import os
+from concurrent.futures import ThreadPoolExecutor, as_completed
 
 from api import get_orders, update_order
 from config import (
@@ -35,6 +37,9 @@ logging.basicConfig(
 )
 
 logger = logging.getLogger("ServientregaBot")
+
+# Configuración de concurrencia
+MAX_WORKERS = 5  # Número de threads simultáneos
 
 
 # ==================== DATA CLASS ====================
@@ -166,46 +171,89 @@ def scrape_tracking(tracking_number: str) -> Optional[TrackingInfo]:
 # ==================== FILTRO DE ÓRDENES ====================
 def filter_orders_for_scraping():
     """
-    Filtra las órdenes que deben ser scrapeadas:
-    - Estado 8 (Empacando)
-    - Tag 5016 (Pick up at office) O dirección con "RETIRA EN CS"
-    - Excluye órdenes que ya tienen tag 31 (En Agencia)
+    Obtiene TODAS las órdenes sin ningún filtro
+    Solo excluye las que ya tienen tag 31 (En Agencia)
     """
-    logger.info("🔄 Obteniendo órdenes con estado 'Empacando'...")
-    orders = get_orders(filter_status=8)
+    logger.info("🔄 Obteniendo todas las órdenes...")
+    orders = get_orders()  # SIN filtro de estado
 
     if not orders:
-        logger.warning("⚠️ No se encontraron órdenes en estado Empacando.")
+        logger.warning("⚠️ No se encontraron órdenes.")
         return []
 
     filtered = []
+    omitidas_con_tag = 0
+    omitidas_sin_guia = 0
 
     for order in orders:
+        order_id = order['id']
         tags = [t.get("id") for t in order.get("tags", [])]
-        address = order.get("shipping_address", {}).get("address", "").lower()
 
-        # Evitar reprocesar órdenes ya marcadas
+        # Solo excluir si ya fue procesada (ya tiene tag "En Agencia")
         if TAG_EN_AGENCIA in tags:
+            logger.info(f"⏭️ Orden {order_id} ya tiene tag 'En Agencia' (31), omitiendo...")
+            omitidas_con_tag += 1
             continue
 
-        has_pickup_tag = TAG_PICKUP in tags
-        address_matches = ADDRESS_KEYWORD in address
-
-        if has_pickup_tag or address_matches:
+        # Verificar que tenga guía
+        partner = order.get("partner") or {}
+        guia = (partner.get("extend_code") or "").strip()
+        
+        if guia:
             filtered.append(order)
+        else:
+            logger.info(f"⏭️ Orden {order_id} no tiene guía, omitiendo...")
+            omitidas_sin_guia += 1
 
-    logger.info(f"📌 Órdenes encontradas: {len(orders)}")
-    logger.info(f"🔍 Órdenes elegibles para scraping: {len(filtered)}")
+    logger.info(f"📌 Total de órdenes obtenidas: {len(orders)}")
+    logger.info(f"🔍 Órdenes con guía para scraping: {len(filtered)}")
+    logger.info(f"⏭️ Órdenes omitidas (ya tienen tag 31): {omitidas_con_tag}")
+    logger.info(f"⏭️ Órdenes omitidas (sin guía): {omitidas_sin_guia}\n")
 
     return filtered
+    
+# ==================== PROCESAMIENTO CON CONCURRENCIA ====================
+def process_single_order(order_data):
+    """
+    Procesa una sola orden (función para ejecutar en thread)
+    
+    Returns:
+        tuple: (order_id, status, info)
+        status puede ser: 'en_agencia', 'en_transito', 'error', 'sin_guia'
+    """
+    order = order_data["order"]
+    idx = order_data["idx"]
+    total = order_data["total"]
+    
+    order_id = order["id"]
+    partner = order.get("partner") or {}
+    guia = (partner.get("extend_code") or "").strip()
+
+    if not guia:
+        logger.error(f"❌ [{idx}/{total}] Orden {order_id}: No tiene guía extend_code")
+        return (order_id, 'sin_guia', None)
+
+    logger.info(f"🔎 [{idx}/{total}] Revisando orden {order_id}, guía: {guia}")
+
+    info = scrape_tracking(guia)
+
+    if not info or not info.is_valid:
+        logger.warning(f"❌ [{order_id}] Guía inválida o scraping fallido")
+        return (order_id, 'error', None)
+
+    if not info.package_in_agency:
+        logger.info(f"⏳ [{order_id}] Aún no está en agencia")
+        return (order_id, 'en_transito', info)
+
+    logger.info(f"🟢 [{order_id}] EN AGENCIA → {info.matched_status}")
+    return (order_id, 'en_agencia', info)
 
 
-# ==================== PROCESAMIENTO PRINCIPAL ====================
 def process_servientrega_orders():
     """
-    Función principal que ejecuta todo el flujo:
-    1. Obtiene órdenes elegibles
-    2. Scrapea el tracking de cada una
+    Función principal que ejecuta todo el flujo con procesamiento concurrente:
+    1. Obtiene órdenes elegibles (SIN filtro de estado)
+    2. Scrapea el tracking de forma simultánea
     3. Actualiza las que están en agencia
     """
     orders = filter_orders_for_scraping()
@@ -218,50 +266,67 @@ def process_servientrega_orders():
     in_agencia = 0
     en_transito = 0
     errores = 0
+    sin_guia = 0
 
-    logger.info(f"🚀 Iniciando scraping para {total} órdenes...")
+    logger.info(f"🚀 Iniciando scraping simultáneo para {total} órdenes con {MAX_WORKERS} workers...")
 
-    for idx, order in enumerate(orders, 1):
+    # Preparar datos para procesar
+    order_data_list = [
+        {"order": order, "idx": idx, "total": total}
+        for idx, order in enumerate(orders, 1)
+    ]
+
+    # Procesar órdenes de forma concurrente
+    orders_to_update = []
+    
+    with ThreadPoolExecutor(max_workers=MAX_WORKERS) as executor:
+        # Enviar todas las tareas
+        future_to_order = {
+            executor.submit(process_single_order, data): data 
+            for data in order_data_list
+        }
+        
+        # Recoger resultados a medida que terminan
+        for future in as_completed(future_to_order):
+            order_data = future_to_order[future]
+            try:
+                order_id, status, info = future.result()
+                
+                if status == 'sin_guia':
+                    sin_guia += 1
+                elif status == 'error':
+                    errores += 1
+                elif status == 'en_transito':
+                    en_transito += 1
+                elif status == 'en_agencia':
+                    in_agencia += 1
+                    orders_to_update.append(order_data["order"])
+                    
+            except Exception as e:
+                logger.error(f"❌ Excepción procesando orden: {e}")
+                errores += 1
+
+    # Actualizar todas las órdenes que están en agencia
+    logger.info(f"\n📝 Actualizando {len(orders_to_update)} órdenes en agencia...")
+    
+    for order in orders_to_update:
         order_id = order["id"]
-        partner = order.get("partner") or {}
-        guia = (partner.get("extend_code") or "").strip()
-
-        if not guia:
-            logger.error(f"❌ [{idx}] Orden {order_id}: No tiene guía extend_code")
-            errores += 1
-            continue
-
-        logger.info(f"🔎 [{idx}] Revisando orden {order_id}, guía: {guia}")
-
-        info = scrape_tracking(guia)
-
-        if not info or not info.is_valid:
-            logger.warning(f"❌ [{order_id}] Guía inválida o scraping fallido")
-            errores += 1
-            continue
-
-        if not info.package_in_agency:
-            logger.info(f"⏳ [{order_id}] Aún no está en agencia")
-            en_transito += 1
-            continue
-
-        logger.info(f"🟢 [{order_id}] EN AGENCIA → {info.matched_status}")
-        in_agencia += 1
-
-        # Actualizar tags
         current_tags = [t["id"] for t in order.get("tags", [])]
         new_tags = list(set(current_tags + [TAG_EN_AGENCIA]))
-        update_order(order_id, {"tags": new_tags})
-
-        logger.info(f"📦 Etiqueta 'En Agencia' añadida a {order_id}")
-
-        time.sleep(DELAY_BETWEEN_REQUESTS)
+        
+        try:
+            update_order(order_id, {"tags": new_tags})
+            logger.info(f"📦 Etiqueta 'En Agencia' añadida a {order_id}")
+        except Exception as e:
+            logger.error(f"❌ Error actualizando orden {order_id}: {e}")
 
     # ========== RESUMEN FINAL ==========
-    logger.info("\n📊 RESUMEN DEL CICLO")
-    logger.info("----------------------------")
-    logger.info(f"🟦 Órdenes revisadas: {total}")
+    logger.info("\n📊 RESUMEN DEL CICLO (SIN FILTRO DE ESTADO)")
+    logger.info("=" * 50)
+    logger.info(f"🟦 Órdenes procesadas: {total}")
     logger.info(f"🟩 En agencia: {in_agencia}")
     logger.info(f"🟨 Aún en tránsito: {en_transito}")
+    logger.info(f"⚠️ Sin guía: {sin_guia}")
     logger.info(f"❌ Con errores: {errores}")
+    logger.info("=" * 50)
     logger.info("⏱️ Ciclo completado.\n")

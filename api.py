@@ -9,7 +9,7 @@ from config import API_BASE_URL, SHOP_ID, API_KEY
 HEADERS = {"Accept": "application/json", "Content-Type": "application/json"}
 
 
-def get_orders(filter_status: int = 8, page: int = 1, page_size: int = 100) -> List[Dict]:
+def get_orders(filter_status: list = [8, 2], page: int = 1, page_size: int = 100) -> List[Dict]:
     """
     Obtiene órdenes filtradas por estado desde Pages.fm
     
