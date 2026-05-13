@@ -60,9 +60,8 @@ class TrackingInfo:
 # ==================== SCRAPING ====================
 def build_tracking_url(tracking_number: str) -> str:
     """Construye la URL de seguimiento con método GET"""
-    BASE_URL = "https://www.servientrega.com.ec/Tracking/"
-    TRACKING_TYPE = "GUIA"
-    return f"{BASE_URL}?guia={tracking_number}&tipo={TRACKING_TYPE}"
+    BASE_URL = "https://www.servientrega.com.ec/Tracking/Index/"
+    return f"{BASE_URL}?guia={tracking_number}"
 
 
 def fetch_tracking_page(
@@ -119,15 +118,17 @@ def fetch_tracking_page(
 def extract_timeline_events(soup: BeautifulSoup) -> List[str]:
     """Extrae todos los eventos del timeline de tracking"""
     events = []
-    timeline_ul = soup.find("ul", class_="timeline")
+    timeline_div = soup.find("div", id="timeline")
 
-    if not timeline_ul:
+    if not timeline_div:
         return []
 
-    for li in timeline_ul.find_all("li", class_="event"):
-        p = li.find("p")
-        if p:
-            events.append(p.get_text(strip=True))
+    for item in timeline_div.find_all("div", class_="timeline-item"):
+        content = item.find("div", class_="timeline-content")
+        if content:
+            paragraphs = content.find_all("p")
+            if paragraphs:
+                events.append(paragraphs[-1].get_text(strip=True))
 
     return events
 
@@ -135,11 +136,21 @@ def extract_timeline_events(soup: BeautifulSoup) -> List[str]:
 def extract_tracking_info(soup: BeautifulSoup, tracking_number: str) -> TrackingInfo:
     """Extrae y procesa la información de tracking"""
     tracking_info = TrackingInfo(tracking_number)
-    timeline = soup.find("ul", class_="timeline")
+    timeline = soup.find("div", id="timeline")
 
-    if not timeline or not timeline.find_all("li", class_="event"):
+    if not timeline or not timeline.find_all("div", class_="timeline-item"):
         tracking_info.is_valid = False
-        logger.warning(f"⚠️ No se encontró timeline para guía {tracking_number}")
+        title = soup.title.string.strip() if soup.title else "sin título"
+        top_divs = [
+            f"<{el.name} id='{el.get('id','')}' class='{' '.join(el.get('class', []))}'>"
+            for el in soup.find_all(["div", "ul", "section"], limit=8)
+        ]
+        logger.critical(
+            f"🚨 POSIBLE CAMBIO DE ESTRUCTURA HTML — guía {tracking_number}\n"
+            f"   Página cargó OK (200) pero no se encontró 'div#timeline'\n"
+            f"   Título de la página : {title}\n"
+            f"   Primeros elementos  : {top_divs}"
+        )
         return tracking_info
 
     events = extract_timeline_events(soup)
@@ -237,9 +248,12 @@ def process_single_order(order_data):
 
     info = scrape_tracking(guia)
 
-    if not info or not info.is_valid:
-        logger.warning(f"❌ [{order_id}] Guía inválida o scraping fallido")
+    if info is None:
+        logger.warning(f"❌ [{order_id}] Scraping fallido (error HTTP o timeout)")
         return (order_id, 'error', None)
+
+    if not info.is_valid:
+        return (order_id, 'html_invalido', None)
 
     if not info.package_in_agency:
         logger.info(f"⏳ [{order_id}] Aún no está en agencia")
@@ -249,13 +263,15 @@ def process_single_order(order_data):
     return (order_id, 'en_agencia', info)
 
 
-def process_servientrega_orders():
+def process_servientrega_orders(dry_run: bool = False):
     """
     Función principal que ejecuta todo el flujo con procesamiento concurrente:
     1. Obtiene órdenes elegibles (SIN filtro de estado)
     2. Scrapea el tracking de forma simultánea
-    3. Actualiza las que están en agencia
+    3. Actualiza las que están en agencia (omitido si dry_run=True)
     """
+    if dry_run:
+        logger.info("🧪 MODO DRY RUN — no se modificará ninguna orden")
     orders = filter_orders_for_scraping()
 
     if not orders:
@@ -267,6 +283,7 @@ def process_servientrega_orders():
     en_transito = 0
     errores = 0
     sin_guia = 0
+    html_invalido = 0
 
     logger.info(f"🚀 Iniciando scraping simultáneo para {total} órdenes con {MAX_WORKERS} workers...")
 
@@ -296,6 +313,8 @@ def process_servientrega_orders():
                     sin_guia += 1
                 elif status == 'error':
                     errores += 1
+                elif status == 'html_invalido':
+                    html_invalido += 1
                 elif status == 'en_transito':
                     en_transito += 1
                 elif status == 'en_agencia':
@@ -307,26 +326,36 @@ def process_servientrega_orders():
                 errores += 1
 
     # Actualizar todas las órdenes que están en agencia
-    logger.info(f"\n📝 Actualizando {len(orders_to_update)} órdenes en agencia...")
-    
-    for order in orders_to_update:
-        order_id = order["id"]
-        current_tags = [t["id"] for t in order.get("tags", [])]
-        new_tags = list(set(current_tags + [TAG_EN_AGENCIA]))
-        
-        try:
-            update_order(order_id, {"tags": new_tags})
-            logger.info(f"📦 Etiqueta 'En Agencia' añadida a {order_id}")
-        except Exception as e:
-            logger.error(f"❌ Error actualizando orden {order_id}: {e}")
+    if dry_run:
+        logger.info(f"\n🧪 DRY RUN — se omite la actualización de {len(orders_to_update)} órdenes en agencia:")
+        for order in orders_to_update:
+            logger.info(f"   🔸 Orden {order['id']} → se agregaría tag {TAG_EN_AGENCIA}")
+    else:
+        logger.info(f"\n📝 Actualizando {len(orders_to_update)} órdenes en agencia...")
+        for order in orders_to_update:
+            order_id = order["id"]
+            current_tags = [t["id"] for t in order.get("tags", [])]
+            new_tags = list(set(current_tags + [TAG_EN_AGENCIA]))
+            try:
+                update_order(order_id, {"tags": new_tags})
+                logger.info(f"📦 Etiqueta 'En Agencia' añadida a {order_id}")
+            except Exception as e:
+                logger.error(f"❌ Error actualizando orden {order_id}: {e}")
 
     # ========== RESUMEN FINAL ==========
     logger.info("\n📊 RESUMEN DEL CICLO (SIN FILTRO DE ESTADO)")
     logger.info("=" * 50)
-    logger.info(f"🟦 Órdenes procesadas: {total}")
-    logger.info(f"🟩 En agencia: {in_agencia}")
-    logger.info(f"🟨 Aún en tránsito: {en_transito}")
-    logger.info(f"⚠️ Sin guía: {sin_guia}")
-    logger.info(f"❌ Con errores: {errores}")
+    logger.info(f"🟦 Órdenes procesadas : {total}")
+    logger.info(f"🟩 En agencia         : {in_agencia}")
+    logger.info(f"🟨 Aún en tránsito    : {en_transito}")
+    logger.info(f"⚠️  Sin guía           : {sin_guia}")
+    logger.info(f"❌ Error HTTP/timeout  : {errores}")
+    logger.info(f"🔴 HTML no reconocido : {html_invalido}")
     logger.info("=" * 50)
+    if html_invalido > 0:
+        logger.critical(
+            f"🚨 ATENCIÓN: {html_invalido} guía(s) devolvieron página válida "
+            f"pero sin la estructura esperada. Revisar logs CRITICAL arriba — "
+            f"posible cambio de HTML en Servientrega."
+        )
     logger.info("⏱️ Ciclo completado.\n")

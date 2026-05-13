@@ -14,7 +14,7 @@ API_KEY = os.getenv("API_KEY")
 
 # ==================== SERVIENTREGA ====================
 HOME_URL = "https://www.servientrega.com.ec/"
-TRACKING_URL = "https://www.servientrega.com.ec/Tracking"
+TRACKING_URL = "https://www.servientrega.com.ec/Tracking/Index"
 
 # ==================== TAGS Y FILTROS ====================
 TAG_PICKUP = 5016
