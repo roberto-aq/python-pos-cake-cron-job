@@ -2,66 +2,92 @@
 Módulo: api.py
 Maneja la comunicación con la API de Pages.fm
 """
+import logging
 import requests
-from typing import List, Dict, Optional
+from typing import List, Dict
 from config import API_BASE_URL, SHOP_ID, API_KEY
 
 HEADERS = {"Accept": "application/json", "Content-Type": "application/json"}
 
+logger = logging.getLogger("ServientregaBot")
 
-def get_orders(filter_status: list = [8, 2], page: int = 1, page_size: int = 100) -> List[Dict]:
+
+class ApiError(Exception):
+    """Error al comunicarse con la API de Pages.fm"""
+
+
+def _sin_key(texto: str) -> str:
+    """Oculta la API key en mensajes de error (requests incluye la URL con el query string)"""
+    return texto.replace(API_KEY, "***") if API_KEY else texto
+
+
+def get_orders(filter_status: List[int], page_size: int = 100, max_pages: int = 50) -> List[Dict]:
     """
-    Obtiene órdenes filtradas por estado desde Pages.fm
-    
+    Obtiene todas las órdenes filtradas por estado desde Pages.fm, recorriendo todas las páginas
+
     Args:
-        filter_status: Estado de la orden (8 = Empacando)
-        page: Número de página
+        filter_status: Estados de la orden (8 = Empacando, 2 = Enviado)
         page_size: Cantidad de resultados por página
-        
+        max_pages: Límite de seguridad de páginas a recorrer
+
     Returns:
         Lista de órdenes
+
+    Raises:
+        ApiError: si la API falla o responde con una estructura inesperada
     """
     url = f"{API_BASE_URL}/shops/{SHOP_ID}/orders"
-    params = {
-        "api_key": API_KEY,
-        "filter_status[]": filter_status,
-        "page": page,
-        "page_size": page_size,
-    }
-    
-    try:
-        resp = requests.get(url, headers=HEADERS, params=params, timeout=10)
-        resp.raise_for_status()
-        data = resp.json()
+    orders = []
+
+    for page in range(1, max_pages + 1):
+        params = {
+            "api_key": API_KEY,
+            "filter_status[]": filter_status,
+            "page": page,
+            "page_size": page_size,
+        }
+
+        try:
+            resp = requests.get(url, headers=HEADERS, params=params, timeout=10)
+            resp.raise_for_status()
+            data = resp.json()
+        except (requests.RequestException, ValueError) as e:
+            # from None: evita que el traceback original (con la URL y la key) se imprima
+            raise ApiError(f"Error al obtener órdenes (página {page}): {_sin_key(str(e))}") from None
 
         # Manejar ambos formatos de respuesta
         if isinstance(data.get("data"), list):
-            return data["data"]
+            entries = data["data"]
+            total_pages = data.get("total_pages")
         elif isinstance(data.get("data"), dict):
-            return data["data"].get("entries", [])
+            entries = data["data"].get("entries", [])
+            total_pages = data["data"].get("total_pages")
         else:
-            print("⚠️ Estructura inesperada en respuesta de API.")
-            return []
+            raise ApiError("Estructura inesperada en respuesta de API de órdenes")
 
-    except requests.RequestException as e:
-        print(f"❌ Error al obtener órdenes: {e}")
-        return []
+        orders.extend(entries)
+
+        if len(entries) < page_size or (total_pages and page >= total_pages):
+            return orders
+
+    logger.warning(f"⚠️ Se alcanzó el límite de {max_pages} páginas; puede haber órdenes sin revisar")
+    return orders
 
 
-def update_order(order_id: int, fields: Dict) -> Optional[Dict]:
+def update_order(order_id: int, fields: Dict) -> bool:
     """
     Actualiza una orden en Pages.fm
-    
+
     Args:
         order_id: ID de la orden
         fields: Diccionario con campos a actualizar (ej: {"tags": [5016, 31]})
-        
+
     Returns:
-        Respuesta de la API o None si falla
+        True si la API confirmó la actualización
     """
     if not API_KEY:
-        print("❌ Error: API_KEY no configurada.")
-        return None
+        logger.error("❌ Error: API_KEY no configurada.")
+        return False
 
     url = f"{API_BASE_URL}/shops/{SHOP_ID}/orders/{order_id}"
     params = {"api_key": API_KEY}
@@ -76,19 +102,18 @@ def update_order(order_id: int, fields: Dict) -> Optional[Dict]:
         )
         res.raise_for_status()
         data = res.json()
-
-        if data.get("success"):
-            print(f"✅ Orden {order_id} actualizada correctamente: {fields}")
-            return data
-        else:
-            print(f"⚠️ Falló actualización de la orden {order_id}: {data}")
-            return data
-
     except requests.HTTPError as e:
-        print(f"❌ Error HTTP al actualizar la orden {order_id}: {e}")
-        print("📤 Payload enviado:", fields)
-        print("📥 Respuesta:", res.text)
-        return None
-    except Exception as e:
-        print(f"❌ Error inesperado actualizando la orden {order_id}: {e}")
-        return None
+        logger.error(f"❌ Error HTTP {e.response.status_code} al actualizar la orden {order_id}")
+        logger.error(f"📤 Payload enviado: {fields}")
+        logger.error(f"📥 Respuesta: {_sin_key(e.response.text[:500])}")
+        return False
+    except (requests.RequestException, ValueError) as e:
+        logger.error(f"❌ Error inesperado actualizando la orden {order_id}: {_sin_key(str(e))}")
+        return False
+
+    if not data.get("success"):
+        logger.warning(f"⚠️ Falló actualización de la orden {order_id}: {_sin_key(str(data))[:500]}")
+        return False
+
+    logger.info(f"✅ Orden {order_id} actualizada correctamente: {fields}")
+    return True
