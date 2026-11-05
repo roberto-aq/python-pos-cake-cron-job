@@ -1,6 +1,7 @@
 # Archivos de configuración
 .env
 
+/audios
 
 # Logs
 logs
