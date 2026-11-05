@@ -9,37 +9,46 @@ load_dotenv()
 # ==================== API PAGES.FM ====================
 API_BASE_URL = "https://pos.pages.fm/api/v1"
 SHOP_ID = os.getenv("SHOP_ID", "100169963")
-TABLE_NAME = os.getenv("TABLE_NAME", "loquesea")
 API_KEY = os.getenv("API_KEY")
-
-# ==================== SERVIENTREGA ====================
-HOME_URL = "https://www.servientrega.com.ec/"
-TRACKING_URL = "https://www.servientrega.com.ec/Tracking/Index"
-
-# ==================== TAGS Y FILTROS ====================
-TAG_PICKUP = 5016
-TAG_EN_AGENCIA = 31
-ADDRESS_KEYWORD = "retira en cs"
-TARGET_STATUS = "Ingresando en Agencia"
 
 # Estados de ordenes a obtener
 # 8 = Empacando, 2 = Shipped -> Enviado
 FILTER_STATUS = [8, 2]
 
+# ==================== SUPABASE ====================
+# Guarda los eventos ya procesados (necesario para el flujo de distribución)
+SUPABASE_URL = os.getenv("SUPABASE_URL")
+SUPABASE_SECRET_KEY = os.getenv("SUPABASE_SECRET_KEY")
+
+# ==================== SERVIENTREGA ====================
+TRACKING_URL = "https://www.servientrega.com.ec/Tracking/Index/"
+
+# ==================== FLUJO AGENCIA ====================
+TAG_EN_AGENCIA = 31
+TEXTO_AGENCIA = "Ingresando en Agencia"
+
+# ==================== FLUJO DISTRIBUCIÓN ====================
+# Etiqueta "En distribucion a cliente" (activable en Empacando y Enviado)
+TAG_ON_DELIVERY = 36
+TEXTO_DISTRIBUCION = "En Distribucion a Cliente"
+
+# Qué hacer si la orden ya tiene TAG_ON_DELIVERY y sale de nuevo a distribución:
+# "quitar_y_agregar" = quita el tag y lo vuelve a poner (2 PUT) para re-disparar el mensaje
+# "agregar"          = reenvía la lista de tags sin cambios
+REDISPARO_TAG = os.getenv("REDISPARO_TAG", "quitar_y_agregar")
+
+# ==================== FLUJO ENTREGADO ====================
+ESTADO_ENTREGADO = "ENTREGADO"
+STATUS_ENTREGADO = 3  # status_name "delivered" en Pages.fm
 
 # ==================== CONFIGURACIÓN DE SCRAPING ====================
-DELAY_BETWEEN_REQUESTS = 3
-DEBUG_MODE = False
+# Con 5 workers Servientrega devolvía muchos 500/timeouts
+MAX_WORKERS = int(os.getenv("MAX_WORKERS", "3"))
 
 HEADERS = {
     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
     "(KHTML, like Gecko) Chrome/91.0.4472.124 Safari/537.36"
 }
-
-# ==================== HORARIOS ====================
-START_HOUR = int(os.getenv("START_HOUR", "3"))
-END_HOUR = int(os.getenv("END_HOUR", "12"))
-SCRAPE_INTERVAL_MINUTES = int(os.getenv("SCRAPE_INTERVAL_MINUTES", "10"))
 
 # ==================== LOGS ====================
 LOG_FOLDER = "logs"
