@@ -20,6 +20,13 @@ FILTER_STATUS = [8, 2]
 SUPABASE_URL = os.getenv("SUPABASE_URL")
 SUPABASE_SECRET_KEY = os.getenv("SUPABASE_SECRET_KEY")
 
+# ==================== ALERTAS ====================
+# Canales por los que se avisa cuando Servientrega cambia su página o deja de
+# responder, separados por coma. Cada canal lee sus propias variables (ver alertas/)
+ALERTAS_CANALES = [
+    c.strip().lower() for c in os.getenv("ALERTAS_CANALES", "telegram").split(",") if c.strip()
+]
+
 # ==================== SERVIENTREGA ====================
 TRACKING_URL = "https://www.servientrega.com.ec/Tracking/Index/"
 

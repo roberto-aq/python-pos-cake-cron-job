@@ -36,6 +36,7 @@ class Tracking:
     estado_actual: Optional[str] = None  # texto de "Estado actual:" en la página
     eventos: List[Evento] = field(default_factory=list)  # del más reciente al más antiguo
     es_valido: bool = True  # False si la página no tiene la estructura esperada
+    encontrada: bool = True  # False si Servientrega responde "Guía no localizada"
 
     @property
     def ultimo_evento(self) -> Optional[Evento]:
@@ -102,6 +103,11 @@ def parsear_tracking(soup: BeautifulSoup, guia: str) -> Tracking:
         tracking.estado_actual = estado.get_text(strip=True) or None
 
     items = soup.select("div#timeline div.timeline-item")
+    if not items and _es_guia_no_localizada(soup):
+        tracking.encontrada = False
+        logger.warning(f"⚠️ Guía {guia}: Servientrega responde 'Guía no localizada'")
+        return tracking
+
     if not items:
         tracking.es_valido = False
         title = soup.title.string.strip() if soup.title and soup.title.string else "sin título"
@@ -132,6 +138,13 @@ def parsear_tracking(soup: BeautifulSoup, guia: str) -> Tracking:
         logger.warning(f"⚠️ No se encontraron eventos en el timeline para {guia}")
 
     return tracking
+
+
+def _es_guia_no_localizada(soup: BeautifulSoup) -> bool:
+    """Página de guía inexistente: no es un cambio de estructura"""
+    return any(
+        "guía no localizada" in h2.get_text(strip=True).lower() for h2 in soup.find_all("h2")
+    )
 
 
 def _parsear_evento(item) -> Optional[Evento]:

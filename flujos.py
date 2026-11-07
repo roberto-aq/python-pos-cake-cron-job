@@ -10,6 +10,7 @@ from concurrent.futures import ThreadPoolExecutor
 from typing import Dict, List, Optional
 
 import db
+from alertas import enviar_alerta
 from api import get_orders, update_order
 from config import (
     API_KEY, FILTER_STATUS, MAX_WORKERS,
@@ -268,6 +269,8 @@ def ejecutar(
             tracking = trackings.get(guia_de(order))
             if tracking is None:
                 resumen["error_servientrega"] += 1
+            elif not tracking.encontrada:
+                resumen["guia_no_localizada"] += 1
             elif not tracking.es_valido:
                 resumen["html_invalido"] += 1
             else:
@@ -278,16 +281,55 @@ def ejecutar(
                     resumen["error_procesando"] += 1
         _log_resumen(flujo.nombre, len(seleccion[flujo.nombre]), resumen)
 
-    html_invalido = sum(1 for t in trackings.values() if t is not None and not t.es_valido)
-    if html_invalido:
-        logger.critical(
-            f"🚨 ATENCIÓN: {html_invalido} guía(s) devolvieron página válida "
-            f"pero sin la estructura esperada. Revisar logs CRITICAL arriba — "
-            f"posible cambio de HTML en Servientrega."
-        )
+    if trackings and not servientrega_funciona(trackings):
+        exito = False
 
     logger.info("⏱️ Ciclo completado.\n")
     return exito
+
+
+def servientrega_funciona(trackings: Dict[str, Optional[Tracking]]) -> bool:
+    """
+    Detecta si Servientrega cambió su página o dejó de responder. Solo alerta cuando
+    el problema afecta a TODAS las guías: una guía rara aislada no es un cambio de
+    estructura. Si devuelve False se envía una alerta por Telegram y el cron termina con error.
+    """
+    sin_respuesta = sum(1 for t in trackings.values() if t is None)
+    no_localizadas = sum(1 for t in trackings.values() if t is not None and not t.encontrada)
+    html_invalido = sum(1 for t in trackings.values() if t is not None and not t.es_valido)
+    validos = [t for t in trackings.values() if t is not None and t.encontrada and t.es_valido]
+    con_eventos = [t for t in validos if t.eventos]
+
+    problema = None
+    if not validos:
+        problema = (
+            f"ninguna de las {len(trackings)} guías se pudo leer "
+            f"(sin respuesta: {sin_respuesta}, sin estructura esperada: {html_invalido}, "
+            f"no localizadas: {no_localizadas})"
+        )
+    elif all(t.estado_actual is None for t in validos):
+        problema = "ninguna guía muestra 'Estado actual' (div.estimated-delivery span)"
+    elif con_eventos and all(e.fecha is None for t in con_eventos for e in t.eventos):
+        problema = "ningún evento tiene fecha legible (¿cambió el formato de fecha?)"
+
+    if problema:
+        logger.critical(
+            f"🚨 ALERTA SERVIENTREGA: {problema}. "
+            f"Posible cambio en la página de tracking; el bot no puede trabajar."
+        )
+        enviar_alerta(
+            f"🚨 Bot Servientrega → Pancake\n"
+            f"{problema}.\n"
+            f"Posible cambio en la página de tracking de Servientrega: el bot no puede trabajar."
+        )
+        return False
+
+    if html_invalido:
+        logger.warning(
+            f"⚠️ {html_invalido} guía(s) sin la estructura esperada (las demás sí). "
+            f"Revisar logs CRITICAL arriba."
+        )
+    return True
 
 
 def _log_resumen(nombre: str, total: int, resumen: Counter) -> None:
